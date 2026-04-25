@@ -125,7 +125,8 @@ async fn main() -> Result<()> {
                 } else {
                     String::new()
                 };
-                println!("{}  {}  {}{}", &s.id[..8], s.created_at, title, tokens);
+                let id_short = if s.id.len() >= 8 { &s.id[..8] } else { &s.id };
+                println!("{}  {}  {}{}", id_short, s.created_at, title, tokens);
             }
         }
         return Ok(());
@@ -284,7 +285,6 @@ async fn run_interactive(
     let mut editor = Editor::new(">");
     editor.set_active(true);
 
-    let _running = true;
     let mut agent_busy = false;
     let mut agent_rx: Option<mpsc::Receiver<AgentEvent>> = None;
     let mut current_assistant_content = String::new();

@@ -380,7 +380,7 @@ impl Component for MessageComponent {
                 let word_width = unicode_width::UnicodeWidthStr::width(word);
 
                 if word.is_empty() {
-                    if current_width + 1 <= avail + prefix_width {
+                    if current_width < avail + prefix_width {
                         current.push(' ');
                         current_width += 1;
                     }

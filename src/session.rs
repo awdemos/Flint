@@ -33,8 +33,13 @@ impl Session {
     }
 
     pub fn session_dir() -> Result<PathBuf> {
-        let data = dirs::data_dir().context("no data dir")?;
-        let dir = data.join("llmclient-rust").join("sessions");
+        if let Ok(dir) = std::env::var("FLINT_TEST_SESSION_DIR") {
+            let path = PathBuf::from(dir);
+            std::fs::create_dir_all(&path)?;
+            return Ok(path);
+        }
+        let home = dirs::home_dir().context("no home dir")?;
+        let dir = home.join(".local/share/flint/sessions");
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
     }
@@ -129,5 +134,151 @@ impl Session {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+static SESSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub fn with_temp_session_dir<F>(f: F)
+where
+    F: FnOnce(),
+{
+    let _guard = SESSION_TEST_LOCK.lock().unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().to_string_lossy().to_string();
+    std::env::set_var("FLINT_TEST_SESSION_DIR", &path);
+    f();
+    std::env::remove_var("FLINT_TEST_SESSION_DIR");
+    let _ = tmp.close();
+}
+
+#[cfg(test)]
+#[allow(clippy::await_holding_lock)]
+pub async fn with_temp_session_dir_async<F, Fut>(f: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let _guard = SESSION_TEST_LOCK.lock().unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().to_string_lossy().to_string();
+    std::env::set_var("FLINT_TEST_SESSION_DIR", &path);
+    f().await;
+    std::env::remove_var("FLINT_TEST_SESSION_DIR");
+    let _ = tmp.close();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_session_new() {
+        let s = Session::new("/tmp/test");
+        assert_eq!(s.working_dir, "/tmp/test");
+        assert!(s.messages.is_empty());
+        assert!(s.title.is_none());
+        assert_eq!(s.total_prompt_tokens, 0);
+        assert_eq!(s.total_completion_tokens, 0);
+    }
+
+    #[test]
+    fn test_session_save_and_load() {
+        with_temp_session_dir(|| {
+            let mut s = Session::new("/tmp/wd");
+            s.title = Some("test session".into());
+            s.messages.push(Message::user("hello"));
+            s.save().unwrap();
+
+            let loaded = Session::load(&s.id).unwrap();
+            assert_eq!(loaded.id, s.id);
+            assert_eq!(loaded.title, Some("test session".into()));
+            assert_eq!(loaded.working_dir, "/tmp/wd");
+            assert_eq!(loaded.messages.len(), 1);
+            assert_eq!(loaded.messages[0].role, "user");
+        });
+    }
+
+    #[test]
+    fn test_session_list() {
+        with_temp_session_dir(|| {
+            let s1 = Session::new("/tmp/a");
+            s1.save().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let s2 = Session::new("/tmp/b");
+            s2.save().unwrap();
+
+            let list = Session::list().unwrap();
+            assert_eq!(list.len(), 2);
+            // Should be sorted newest first
+            assert_eq!(list[0].id, s2.id);
+            assert_eq!(list[1].id, s1.id);
+        });
+    }
+
+    #[test]
+    fn test_session_latest() {
+        with_temp_session_dir(|| {
+            assert!(Session::latest().unwrap().is_none());
+
+            let s = Session::new("/tmp/wd");
+            s.save().unwrap();
+
+            let latest = Session::latest().unwrap().unwrap();
+            assert_eq!(latest.id, s.id);
+        });
+    }
+
+    #[test]
+    fn test_session_export_to_markdown() {
+        with_temp_session_dir(|| {
+            let mut s = Session::new("/tmp/wd");
+            s.title = Some("my session".into());
+            s.messages.push(Message::system("be helpful"));
+            s.messages.push(Message::user("hello"));
+            s.messages.push(Message::assistant("hi there"));
+            s.save().unwrap();
+
+            let tmp = TempDir::new().unwrap();
+            let md_path = tmp.path().join("out.md");
+            s.export_to_markdown(&md_path).unwrap();
+
+            let md = std::fs::read_to_string(&md_path).unwrap();
+            assert!(md.contains("# Session"));
+            assert!(md.contains("**Title:** my session"));
+            assert!(md.contains("## System"));
+            assert!(md.contains("## User"));
+            assert!(md.contains("## Assistant"));
+            assert!(md.contains("hi there"));
+        });
+    }
+
+    #[test]
+    fn test_session_export_with_tool_calls() {
+        with_temp_session_dir(|| {
+            let mut s = Session::new("/tmp/wd");
+            let mut msg = Message::assistant("calling tool");
+            msg.tool_calls = Some(vec![crate::llm::ToolCall {
+                id: Some("call_1".into()),
+                call_type: Some("function".into()),
+                function: Some(crate::llm::FunctionCall {
+                    name: Some("read".into()),
+                    arguments: "{}".into(),
+                }),
+                index: None,
+            }]);
+            s.messages.push(msg);
+            s.save().unwrap();
+
+            let tmp = TempDir::new().unwrap();
+            let md_path = tmp.path().join("out.md");
+            s.export_to_markdown(&md_path).unwrap();
+
+            let md = std::fs::read_to_string(&md_path).unwrap();
+            assert!(md.contains("**Tool call:**"));
+        });
     }
 }

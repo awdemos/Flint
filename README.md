@@ -80,6 +80,12 @@ Never use `unwrap()` in production code.
 | `config.rs` | Hierarchical `AGENTS.md` loader |
 | `slash.rs` | Command parser |
 
+## Disclaimer
+
+**USE AT YOUR OWN RISK.** This tool executes bash commands and modifies files on your system automatically based on LLM-generated responses. The author(s) make no claims of responsibility for any damage, data loss, or unintended consequences that may result from using this software. By using Flint, you acknowledge that you understand these risks and accept full responsibility for any actions taken by the tool.
+
 ## License
 
-MIT
+MIT License
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

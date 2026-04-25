@@ -40,6 +40,41 @@ impl LlmClient {
         *self.model.lock().unwrap() = model.into();
     }
 
+    async fn stream_impl(
+        &self,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>> {
+        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let req_body = CompletionRequest {
+            model: self.model.lock().unwrap().clone(),
+            messages: messages.to_vec(),
+            tools: if tools.is_empty() {
+                None
+            } else {
+                Some(tools.to_vec())
+            },
+            stream: Some(true),
+        };
+
+        let mut req = self.client.post(&url).json(&req_body.to_json());
+        if let Some(key) = &self.api_key {
+            req = req.bearer_auth(key);
+        }
+
+        let resp = req.send().await.context("LLM stream request failed")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            anyhow::bail!("LLM API error {status}: {text}");
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let bytes_stream = resp.bytes_stream();
+        tokio::spawn(parse_sse_stream(bytes_stream, tx));
+        Ok(rx)
+    }
+
     #[allow(dead_code)]
     pub async fn complete(
         &self,
@@ -74,40 +109,27 @@ impl LlmClient {
         Ok(body)
     }
 
+    #[allow(dead_code)]
     pub async fn stream(
         &self,
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>> {
-        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let req_body = CompletionRequest {
-            model: self.model.lock().unwrap().clone(),
-            messages: messages.to_vec(),
-            tools: if tools.is_empty() {
-                None
-            } else {
-                Some(tools.to_vec())
-            },
-            stream: Some(true),
-        };
-
-        let mut req = self.client.post(&url).json(&req_body.to_json());
-        if let Some(key) = &self.api_key {
-            req = req.bearer_auth(key);
-        }
-
-        let resp = req.send().await.context("LLM stream request failed")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("LLM API error {status}: {text}");
-        }
-
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let bytes_stream = resp.bytes_stream();
-        tokio::spawn(parse_sse_stream(bytes_stream, tx));
-        Ok(rx)
+        self.stream_impl(messages, tools).await
     }
+}
+
+fn find_sse_boundary(buf: &str) -> Option<usize> {
+    let mut pos = None;
+    if let Some(i) = buf.find("\r\n\r\n") {
+        pos = Some(i);
+    }
+    if let Some(i) = buf.find("\n\n") {
+        if pos.is_none_or(|p| i < p) {
+            pos = Some(i);
+        }
+    }
+    pos
 }
 
 async fn parse_sse_stream(
@@ -120,11 +142,11 @@ async fn parse_sse_stream(
             Ok(bytes) => {
                 buf.push_str(&String::from_utf8_lossy(&bytes));
                 // SSE events are separated by blank lines (\n\n or \r\n\r\n)
-                while let Some(pos) = buf.find("\n\n") {
+                while let Some(pos) = find_sse_boundary(&buf) {
                     let rest = buf.split_off(pos);
                     let _ = process_sse_event(&buf, &tx).await;
                     buf = rest;
-                    // strip the \n\n separator (handle both \n\n and \r\n\r\n)
+                    // strip the separator
                     if buf.starts_with("\r\n\r\n") {
                         buf.drain(..4);
                     } else if buf.starts_with("\n\n") {
@@ -397,6 +419,38 @@ struct StreamDelta {
     tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<String>,
+}
+
+#[async_trait::async_trait]
+pub trait LlmBackend: Send + Sync {
+    async fn stream(
+        &self,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>>;
+    fn base_url(&self) -> &str;
+    fn model_name(&self) -> String;
+    fn set_model(&self, model: String);
+}
+
+#[async_trait::async_trait]
+impl LlmBackend for LlmClient {
+    async fn stream(
+        &self,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>> {
+        self.stream_impl(messages, tools).await
+    }
+    fn base_url(&self) -> &str {
+        LlmClient::base_url(self)
+    }
+    fn model_name(&self) -> String {
+        LlmClient::model_name(self)
+    }
+    fn set_model(&self, model: String) {
+        LlmClient::set_model(self, model);
+    }
 }
 
 #[derive(Debug, Clone)]

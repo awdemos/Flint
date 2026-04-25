@@ -279,6 +279,14 @@ async fn edit_tool(working_dir: &Path, args: &Value) -> Result<(String, bool)> {
     Ok((format!("Edited {}", abs.display()), false))
 }
 
+struct ChildGuard(tokio::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.start_kill();
+    }
+}
+
 async fn bash_tool(working_dir: &Path, args: &Value) -> Result<(String, bool)> {
     let command = args["command"].as_str().context("bash: missing command")?;
     let timeout_secs = args["timeout"].as_u64();
@@ -291,12 +299,14 @@ async fn bash_tool(working_dir: &Path, args: &Value) -> Result<(String, bool)> {
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
 
-    let child = cmd.spawn().context("bash: failed to spawn")?;
+    let mut child = cmd.spawn().context("bash: failed to spawn")?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let mut child = ChildGuard(child);
 
     let run = async {
-        let mut child = child;
-        let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
+        let mut stdout = stdout;
+        let mut stderr = stderr;
         let mut out = String::new();
         let mut err = String::new();
 
@@ -304,6 +314,7 @@ async fn bash_tool(working_dir: &Path, args: &Value) -> Result<(String, bool)> {
         let mut buf_err = vec![0u8; 8192];
         let mut done_out = false;
         let mut done_err = false;
+        let mut child_status: Option<std::process::ExitStatus> = None;
 
         loop {
             tokio::select! {
@@ -317,8 +328,13 @@ async fn bash_tool(working_dir: &Path, args: &Value) -> Result<(String, bool)> {
                     if count == 0 { done_err = true; }
                     else { err.push_str(&String::from_utf8_lossy(&buf_err[..count])); }
                 }
-                status = child.wait() => {
-                    return Ok::<_, anyhow::Error>((status?, out, err));
+                s = child.0.wait(), if child_status.is_none() => {
+                    child_status = Some(s?);
+                }
+            }
+            if done_out && done_err {
+                if let Some(status) = child_status {
+                    break Ok::<_, anyhow::Error>((status, out, err));
                 }
             }
         }
@@ -461,5 +477,263 @@ fn resolve_path_with_cwd(path: &str, cwd: &Path) -> Result<PathBuf> {
         Ok(home.join(rest))
     } else {
         Ok(cwd.join(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::FunctionCall;
+    use serde_json::json;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn temp_dir() -> (TempDir, PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().to_path_buf();
+        (dir, path)
+    }
+
+    #[tokio::test]
+    async fn test_write_tool_creates_file() {
+        let (_tmp, cwd) = temp_dir();
+        let args = json!({"path": "test.txt", "content": "hello world"});
+        let (output, is_error) = write_tool(&cwd, &args).await.unwrap();
+        assert!(!is_error);
+        assert!(output.contains("Wrote"));
+        assert_eq!(fs::read_to_string(cwd.join("test.txt")).unwrap(), "hello world");
+    }
+
+    #[tokio::test]
+    async fn test_write_tool_creates_nested_dirs() {
+        let (_tmp, cwd) = temp_dir();
+        let args = json!({"path": "a/b/c.txt", "content": "nested"});
+        let (_, is_error) = write_tool(&cwd, &args).await.unwrap();
+        assert!(!is_error);
+        assert!(cwd.join("a/b/c.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn test_write_tool_overwrites() {
+        let (_tmp, cwd) = temp_dir();
+        fs::write(cwd.join("overwrite.txt"), "old").unwrap();
+        let args = json!({"path": "overwrite.txt", "content": "new"});
+        let (_, is_error) = write_tool(&cwd, &args).await.unwrap();
+        assert!(!is_error);
+        assert_eq!(fs::read_to_string(cwd.join("overwrite.txt")).unwrap(), "new");
+    }
+
+    #[tokio::test]
+    async fn test_read_tool_reads_file() {
+        let (_tmp, cwd) = temp_dir();
+        fs::write(cwd.join("read.txt"), "line1\nline2\nline3").unwrap();
+        let args = json!({"path": cwd.join("read.txt").to_str()});
+        let (output, is_error) = read_tool(&args).await.unwrap();
+        assert!(!is_error);
+        assert!(output.contains("line1"));
+        assert!(output.contains("line2"));
+        assert!(output.contains("line3"));
+    }
+
+    #[tokio::test]
+    async fn test_read_tool_with_offset_and_limit() {
+        let (_tmp, cwd) = temp_dir();
+        let content: String = (1..=100).map(|i| format!("line{i}\n")).collect();
+        fs::write(cwd.join("big.txt"), &content).unwrap();
+        let args = json!({"path": cwd.join("big.txt").to_str(), "offset": 5, "limit": 3});
+        let (output, is_error) = read_tool(&args).await.unwrap();
+        assert!(!is_error);
+        assert!(output.contains("line5"));
+        assert!(output.contains("line6"));
+        assert!(output.contains("line7"));
+        assert!(!output.contains("line8"));
+    }
+
+    #[tokio::test]
+    async fn test_read_tool_directory() {
+        let (_tmp, cwd) = temp_dir();
+        fs::create_dir(cwd.join("subdir")).unwrap();
+        fs::write(cwd.join("subdir/file.txt"), "x").unwrap();
+        let args = json!({"path": cwd.join("subdir").to_str()});
+        let (output, is_error) = read_tool(&args).await.unwrap();
+        assert!(!is_error);
+        assert!(output.contains("Directory:"));
+        assert!(output.contains("[f] file.txt"));
+    }
+
+    #[tokio::test]
+    async fn test_read_tool_missing_file() {
+        let args = json!({"path": "/does/not/exist"});
+        let result = read_tool(&args).await;
+        assert!(result.is_err() || result.unwrap().1);
+    }
+
+    #[tokio::test]
+    async fn test_edit_tool_replaces_text() {
+        let (_tmp, cwd) = temp_dir();
+        fs::write(cwd.join("edit.txt"), "old text here").unwrap();
+        let args = json!({"path": "edit.txt", "oldText": "old text", "newText": "new text"});
+        let (output, is_error) = edit_tool(&cwd, &args).await.unwrap();
+        assert!(!is_error);
+        assert!(output.contains("Edited"));
+        assert_eq!(fs::read_to_string(cwd.join("edit.txt")).unwrap(), "new text here");
+    }
+
+    #[tokio::test]
+    async fn test_edit_tool_old_text_not_found() {
+        let (_tmp, cwd) = temp_dir();
+        fs::write(cwd.join("no_match.txt"), "content").unwrap();
+        let args = json!({"path": "no_match.txt", "oldText": "missing", "newText": "x"});
+        let (output, is_error) = edit_tool(&cwd, &args).await.unwrap();
+        assert!(is_error);
+        assert!(output.contains("not found"));
+    }
+
+    #[tokio::test]
+    async fn test_edit_tool_only_replaces_first() {
+        let (_tmp, cwd) = temp_dir();
+        fs::write(cwd.join("multi.txt"), "aa aa aa").unwrap();
+        let args = json!({"path": "multi.txt", "oldText": "aa", "newText": "bb"});
+        edit_tool(&cwd, &args).await.unwrap();
+        assert_eq!(fs::read_to_string(cwd.join("multi.txt")).unwrap(), "bb aa aa");
+    }
+
+    #[tokio::test]
+    async fn test_bash_tool_echo() {
+        let (_tmp, cwd) = temp_dir();
+        let args = json!({"command": "echo hello"});
+        let (output, is_error) = bash_tool(&cwd, &args).await.unwrap();
+        assert!(!is_error);
+        assert!(output.contains("hello"));
+    }
+
+    #[tokio::test]
+    async fn test_bash_tool_exit_code() {
+        let (_tmp, cwd) = temp_dir();
+        let args = json!({"command": "exit 1"});
+        let (output, is_error) = bash_tool(&cwd, &args).await.unwrap();
+        assert!(is_error);
+        assert!(output.contains("1"));
+    }
+
+    #[tokio::test]
+    async fn test_bash_tool_timeout() {
+        let (_tmp, cwd) = temp_dir();
+        let args = json!({"command": "sleep 10", "timeout": 1});
+        let (output, is_error) = bash_tool(&cwd, &args).await.unwrap();
+        assert!(is_error);
+        assert!(output.contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn test_bash_tool_stderr() {
+        let (_tmp, cwd) = temp_dir();
+        let args = json!({"command": "echo err >&2"});
+        let (output, is_error) = bash_tool(&cwd, &args).await.unwrap();
+        assert!(!is_error);
+        assert!(output.contains("err"));
+    }
+
+    #[tokio::test]
+    async fn test_ls_tool() {
+        let (_tmp, cwd) = temp_dir();
+        fs::write(cwd.join("a.txt"), "").unwrap();
+        fs::create_dir(cwd.join("b_dir")).unwrap();
+        let args = json!({"path": "."});
+        let (output, is_error) = ls_tool(&cwd, &args).await.unwrap();
+        assert!(!is_error);
+        assert!(output.contains("[f] a.txt"));
+        assert!(output.contains("[d] b_dir"));
+    }
+
+    #[tokio::test]
+    async fn test_find_tool() {
+        let (_tmp, cwd) = temp_dir();
+        fs::write(cwd.join("x.rs"), "").unwrap();
+        fs::write(cwd.join("y.rs"), "").unwrap();
+        fs::write(cwd.join("z.txt"), "").unwrap();
+        let args = json!({"pattern": "*.rs"});
+        let (output, is_error) = find_tool(&cwd, &args).await.unwrap();
+        assert!(!is_error);
+        assert!(output.contains("x.rs"));
+        assert!(output.contains("y.rs"));
+        assert!(!output.contains("z.txt"));
+    }
+
+    #[tokio::test]
+    async fn test_grep_tool() {
+        let (_tmp, cwd) = temp_dir();
+        fs::write(cwd.join("grep.txt"), "hello world\nfoo bar\nhello again").unwrap();
+        let args = json!({"pattern": "hello", "path": "."});
+        let (output, is_error) = grep_tool(&cwd, &args).await.unwrap();
+        assert!(!is_error);
+        assert!(output.contains("hello world"));
+        assert!(output.contains("hello again"));
+        assert!(!output.contains("foo bar"));
+    }
+
+    #[tokio::test]
+    async fn test_execute_tool_call_unknown_tool() {
+        let tc = ToolCall {
+            id: Some("1".into()),
+            call_type: Some("function".into()),
+            function: Some(FunctionCall {
+                name: Some("nonexistent".into()),
+                arguments: "{}".into(),
+            }),
+            index: None,
+        };
+        let result = execute_tool_call(Path::new("/tmp"), &tc).await.unwrap();
+        assert!(result.is_error);
+        assert!(result.output.contains("Unknown tool"));
+    }
+
+    #[tokio::test]
+    async fn test_execute_tool_call_invalid_json() {
+        let tc = ToolCall {
+            id: Some("1".into()),
+            call_type: Some("function".into()),
+            function: Some(FunctionCall {
+                name: Some("read".into()),
+                arguments: "not json".into(),
+            }),
+            index: None,
+        };
+        let result = execute_tool_call(Path::new("/tmp"), &tc).await.unwrap();
+        assert!(result.is_error);
+        assert!(result.output.contains("Invalid JSON"));
+    }
+
+    #[test]
+    fn test_resolve_path_absolute() {
+        let p = resolve_path("/tmp/test").unwrap();
+        assert_eq!(p, PathBuf::from("/tmp/test"));
+    }
+
+    #[test]
+    fn test_resolve_path_relative() {
+        let p = resolve_path("foo/bar").unwrap();
+        assert!(p.is_absolute());
+        assert!(p.ends_with("foo/bar"));
+    }
+
+    #[test]
+    fn test_resolve_path_with_cwd() {
+        let cwd = PathBuf::from("/tmp");
+        let p = resolve_path_with_cwd("foo", &cwd).unwrap();
+        assert_eq!(p, PathBuf::from("/tmp/foo"));
+    }
+
+    #[test]
+    fn test_build_tool_definitions() {
+        let tools = build_tool_definitions();
+        let names: Vec<&str> = tools.iter().map(|t| t.function.name.as_str()).collect();
+        assert!(names.contains(&"read"));
+        assert!(names.contains(&"write"));
+        assert!(names.contains(&"edit"));
+        assert!(names.contains(&"bash"));
+        assert!(names.contains(&"grep"));
+        assert!(names.contains(&"find"));
+        assert!(names.contains(&"ls"));
     }
 }

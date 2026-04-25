@@ -5,7 +5,7 @@ use tokio::sync::{mpsc, Mutex};
 use tracing::{info, warn};
 
 use crate::config::load_agents_md;
-use crate::llm::{LlmClient, Message, StreamEvent};
+use crate::llm::{LlmBackend, LlmClient, Message, StreamEvent};
 use crate::session::Session;
 use crate::tools::{build_tool_definitions, execute_tool_call};
 
@@ -35,7 +35,7 @@ pub enum AgentEvent {
 
 /// The agent orchestrates the LLM loop.
 pub struct Agent {
-    client: LlmClient,
+    client: Arc<dyn LlmBackend>,
     session: Arc<Mutex<Session>>,
     working_dir: PathBuf,
     tools: Vec<crate::llm::Tool>,
@@ -43,6 +43,10 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(client: LlmClient, session: Session, working_dir: PathBuf) -> Self {
+        Self::new_with_backend(Arc::new(client), session, working_dir)
+    }
+
+    pub fn new_with_backend(client: Arc<dyn LlmBackend>, session: Session, working_dir: PathBuf) -> Self {
         Self {
             client,
             session: Arc::new(Mutex::new(session)),
@@ -67,10 +71,12 @@ impl Agent {
         }
 
         if session.title.is_none() {
-            let title = if user_message.len() > 50 {
-                format!("{}...", &user_message[..50])
+            let mut chars = user_message.chars();
+            let title: String = chars.by_ref().take(50).collect();
+            let title = if chars.next().is_some() {
+                format!("{title}...")
             } else {
-                user_message.clone()
+                title
             };
             session.title = Some(title);
         }
@@ -257,7 +263,7 @@ impl Agent {
     }
 
     pub fn set_model(&self, model: impl Into<String>) {
-        self.client.set_model(model);
+        self.client.set_model(model.into());
     }
 
     pub fn endpoint(&self) -> &str {
@@ -297,4 +303,287 @@ Guidelines:
     }
 
     prompt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::{FunctionCall, Message, StreamEvent, ToolCall};
+    use crate::session::with_temp_session_dir_async;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    struct MockLlm {
+        events: Mutex<Vec<Vec<StreamEvent>>>,
+        call_count: AtomicUsize,
+    }
+
+    impl MockLlm {
+        fn new(events: Vec<Vec<StreamEvent>>) -> Self {
+            Self {
+                events: Mutex::new(events),
+                call_count: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmBackend for MockLlm {
+        async fn stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[crate::llm::Tool],
+        ) -> Result<tokio::sync::mpsc::Receiver<StreamEvent>> {
+            let idx = self.call_count.fetch_add(1, Ordering::SeqCst);
+            let events = self.events.lock().unwrap().get(idx).cloned().unwrap_or_default();
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            tokio::spawn(async move {
+                for ev in events {
+                    let _ = tx.send(ev).await;
+                }
+            });
+            Ok(rx)
+        }
+
+        fn base_url(&self) -> &str {
+            "mock://test"
+        }
+
+        fn model_name(&self) -> String {
+            "mock-model".into()
+        }
+
+        fn set_model(&self, _model: String) {}
+    }
+
+    #[tokio::test]
+    async fn test_agent_simple_text_response() {
+        with_temp_session_dir_async(|| async {
+            let tmp = TempDir::new().unwrap();
+            let mock = Arc::new(MockLlm::new(vec![vec![
+                StreamEvent::TextDelta { content: "hello".into() },
+                StreamEvent::Usage { prompt_tokens: 1, completion_tokens: 1 },
+                StreamEvent::Done,
+            ]]));
+            let agent = Agent::new_with_backend(mock, Session::new("/tmp"), tmp.path().into());
+            let (tx, mut rx) = mpsc::channel(64);
+            agent.run("hi".into(), tx).await.unwrap();
+
+            let mut texts = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    AgentEvent::Text { content } => texts.push(content),
+                    AgentEvent::TurnDone => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(texts.join(""), "hello");
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn test_agent_tool_call_and_result() {
+        with_temp_session_dir_async(|| async {
+            let tmp = TempDir::new().unwrap();
+            fs::write(tmp.path().join("test.txt"), "old content").unwrap();
+
+            let mock = Arc::new(MockLlm::new(vec![
+                // First turn: tool call
+                vec![
+                    StreamEvent::ToolCallDelta {
+                        tool_call: ToolCall {
+                            id: Some("call_1".into()),
+                            call_type: Some("function".into()),
+                            function: Some(FunctionCall {
+                                name: Some("read".into()),
+                                arguments: format!(
+                                    "{{\"path\": \"{}\"}}",
+                                    tmp.path().join("test.txt").display()
+                                ),
+                            }),
+                            index: Some(0),
+                        },
+                    },
+                    StreamEvent::Done,
+                ],
+                // Second turn: text response after tool result
+                vec![
+                    StreamEvent::TextDelta { content: "done".into() },
+                    StreamEvent::Done,
+                ],
+            ]));
+
+            let agent = Agent::new_with_backend(mock, Session::new("/tmp"), tmp.path().into());
+            let (tx, mut rx) = mpsc::channel(64);
+            agent.run("read file".into(), tx).await.unwrap();
+
+            let mut saw_tool_call = false;
+            let mut saw_tool_result = false;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    AgentEvent::ToolCall { name, .. } if name == "read" => saw_tool_call = true,
+                    AgentEvent::ToolResult { name, output, .. } if name == "read" => {
+                        saw_tool_result = true;
+                        assert!(output.contains("old content"));
+                    }
+                    AgentEvent::TurnDone => break,
+                    _ => {}
+                }
+            }
+            assert!(saw_tool_call, "should have seen tool call");
+            assert!(saw_tool_result, "should have seen tool result");
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn test_agent_max_turns() {
+        with_temp_session_dir_async(|| async {
+            let tmp = TempDir::new().unwrap();
+            // Create many turns that would loop forever without the limit
+            let mut turns = Vec::new();
+            for _ in 0..30 {
+                turns.push(vec![
+                    StreamEvent::ToolCallDelta {
+                        tool_call: ToolCall {
+                            id: Some("call_1".into()),
+                            call_type: Some("function".into()),
+                            function: Some(FunctionCall {
+                                name: Some("ls".into()),
+                                arguments: "{}".into(),
+                            }),
+                            index: Some(0),
+                        },
+                    },
+                    StreamEvent::Done,
+                ]);
+            }
+
+            let mock = Arc::new(MockLlm::new(turns));
+            let agent = Agent::new_with_backend(mock, Session::new("/tmp"), tmp.path().into());
+            let (tx, mut rx) = mpsc::channel(64);
+            agent.run("loop".into(), tx).await.unwrap();
+
+            let mut saw_error = false;
+            while let Some(ev) = rx.recv().await {
+                if let AgentEvent::Error { message } = ev {
+                    if message.contains("maximum turn limit") {
+                        saw_error = true;
+                        break;
+                    }
+                }
+            }
+            assert!(saw_error, "should have hit max turn limit");
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn test_agent_session_saves_messages() {
+        with_temp_session_dir_async(|| async {
+            let tmp = TempDir::new().unwrap();
+            let mock = Arc::new(MockLlm::new(vec![vec![
+                StreamEvent::TextDelta { content: "response".into() },
+                StreamEvent::Done,
+            ]]));
+
+            let session = Session::new("/tmp");
+            let session_id = session.id.clone();
+            let agent = Agent::new_with_backend(mock, session, tmp.path().into());
+            let (tx, mut rx) = mpsc::channel(64);
+            agent.run("hello".into(), tx).await.unwrap();
+
+            // Drain all events
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, AgentEvent::TurnDone | AgentEvent::Error { .. }) {
+                    break;
+                }
+            }
+
+            // Check session was saved with messages
+            let saved = Session::load(&session_id).unwrap();
+            assert!(saved.messages.iter().any(|m| m.role == "user"));
+            assert!(saved.messages.iter().any(|m| m.role == "assistant"));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn test_agent_sets_title() {
+        with_temp_session_dir_async(|| async {
+            let tmp = TempDir::new().unwrap();
+            let mock = Arc::new(MockLlm::new(vec![vec![
+                StreamEvent::TextDelta { content: "ok".into() },
+                StreamEvent::Done,
+            ]]));
+
+            let session = Session::new("/tmp");
+            let session_id = session.id.clone();
+            let agent = Agent::new_with_backend(mock, session, tmp.path().into());
+            let (tx, mut rx) = mpsc::channel(64);
+            agent.run("my test prompt".into(), tx).await.unwrap();
+
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, AgentEvent::TurnDone | AgentEvent::Error { .. }) {
+                    break;
+                }
+            }
+
+            let saved = Session::load(&session_id).unwrap();
+            assert_eq!(saved.title, Some("my test prompt".into()));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn test_agent_stream_error() {
+        with_temp_session_dir_async(|| async {
+            let tmp = TempDir::new().unwrap();
+            let mock = Arc::new(MockLlm::new(vec![vec![
+                StreamEvent::Error {
+                    message: "network failure".into(),
+                },
+            ]]));
+
+            let agent = Agent::new_with_backend(mock, Session::new("/tmp"), tmp.path().into());
+            let (tx, mut rx) = mpsc::channel(64);
+            agent.run("test".into(), tx).await.unwrap();
+
+            let mut saw_error = false;
+            while let Some(ev) = rx.recv().await {
+                if let AgentEvent::Error { message } = ev {
+                    assert!(message.contains("network failure"));
+                    saw_error = true;
+                    break;
+                }
+            }
+            assert!(saw_error);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn test_agent_empty_response_becomes_no_response() {
+        with_temp_session_dir_async(|| async {
+            let tmp = TempDir::new().unwrap();
+            let mock = Arc::new(MockLlm::new(vec![vec![
+                StreamEvent::TextDelta { content: "   ".into() },
+                StreamEvent::Done,
+            ]]));
+
+            let session = Session::new("/tmp");
+            let session_id = session.id.clone();
+            let agent = Agent::new_with_backend(mock, session, tmp.path().into());
+            let (tx, mut rx) = mpsc::channel(64);
+            agent.run("test".into(), tx).await.unwrap();
+
+            while let Some(ev) = rx.recv().await {
+                if let AgentEvent::TurnDone = ev {
+                    break;
+                }
+            }
+
+            let saved = Session::load(&session_id).unwrap();
+            let assistant_msg = saved.messages.iter().find(|m| m.role == "assistant").unwrap();
+            assert_eq!(assistant_msg.content, Some("(no response)".into()));
+        }).await;
+    }
+
+    use std::fs;
 }
